@@ -45,7 +45,7 @@ extern "C" {
 class X11NativeWindowBuffer : public BaseNativeWindowBuffer
 {
 public:
-    X11NativeWindowBuffer() : busy(0), youngest(0), other(0) {}
+    X11NativeWindowBuffer() : busy(0), youngest(0), other(0), windowDepth(0), pixmap(0) {}
     X11NativeWindowBuffer(ANativeWindowBuffer *other)
     {
         ANativeWindowBuffer::width = other->width;
@@ -58,6 +58,7 @@ public:
         this->busy = 0;
         this->other = other;
         this->youngest = 0;
+        this->windowDepth = 0;
         this->pixmap = 0;
     }
 
@@ -123,7 +124,6 @@ public:
     void unlock();
     void frame();
     void resize(unsigned int width, unsigned int height);
-    void releaseBuffer(struct wl_buffer *buffer);
 
     virtual int setSwapInterval(int interval);
     void prepareSwap(EGLint *damage_rects, EGLint damage_n_rects);
@@ -154,7 +154,10 @@ private:
     X11NativeWindowBuffer *addBuffer();
     void destroyBuffer(X11NativeWindowBuffer *);
     void destroyBuffers();
-    int readQueue(bool block);
+    void readQueue();
+    void releaseBuffer(X11NativeWindowBuffer *wnb);
+    void destroyImage();
+    bool createShmImage(int stride, int height);
 
     void copyToX11(X11NativeWindowBuffer *wnb);
     void tryEnableDRIHybris();
@@ -162,9 +165,6 @@ private:
     void handlePresentEvent(xcb_present_generic_event_t *ge);
 
     std::list<X11NativeWindowBuffer *> m_bufList;
-    std::list<X11NativeWindowBuffer *> fronted;
-    std::list<X11NativeWindowBuffer *> posted;
-    std::list<X11NativeWindowBuffer *> post_registered;
     std::deque<X11NativeWindowBuffer *> queue;
 
     Display* m_display;
@@ -192,7 +192,6 @@ private:
 
     pthread_mutex_t mutex;
     pthread_cond_t cond;
-    int m_queueReads;
     int m_freeBufs;
     EGLint *m_damage_rects, m_damage_n_rects;
     int m_swap_interval;

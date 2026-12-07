@@ -42,12 +42,11 @@ extern "C" {
 }
 #endif
 
+// Called from readQueue(), so the caller holds the lock.
 void X11NativeWindow::resize(unsigned int width, unsigned int height)
 {
-    lock();
     this->m_defaultWidth = this->m_width = width;
     this->m_defaultHeight = this->m_height = height;
-    unlock();
 }
 
 void X11NativeWindow::lock()
@@ -63,8 +62,6 @@ void X11NativeWindow::unlock()
 X11NativeWindow::X11NativeWindow(Display* xl_display, Window xl_window,
                                  bool drihybris)
 {
-    int wayland_ok;
-
     HYBRIS_TRACE_BEGIN("x11-platform", "create_window", "");
     this->m_window = xl_window;
     this->m_display = xl_display;
@@ -128,10 +125,15 @@ X11NativeWindow::X11NativeWindow(Display* xl_display, Window xl_window,
     m_specialEvent = 0;
     registerForPresentEvents();
 
+    if (m_useShm && !XShmQueryExtension(m_display)) {
+        m_useShm = false;
+        TRACE("MIT-SHM is not available");
+    }
+    m_shminfo.shmaddr = NULL;
+
     m_usage=GRALLOC_USAGE_HW_RENDER | GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_SW_READ_OFTEN;
     pthread_mutex_init(&mutex, NULL);
     pthread_cond_init(&cond, NULL);
-    m_queueReads = 0;
     m_freeBufs = 0;
     m_damage_rects = NULL;
     m_damage_n_rects = 0;
@@ -142,8 +144,17 @@ X11NativeWindow::X11NativeWindow(Display* xl_display, Window xl_window,
 
 X11NativeWindow::~X11NativeWindow()
 {
-    std::list<X11NativeWindowBuffer *>::iterator it = m_bufList.begin();
     destroyBuffers();
+    destroyImage();
+
+    if (m_specialEvent)
+        xcb_unregister_for_special_event(m_connection, m_specialEvent);
+    xcb_free_gc(m_connection, m_xcb_gc);
+    XFreeGC(m_display, m_gc);
+    xcb_flush(m_connection);
+
+    pthread_cond_destroy(&cond);
+    pthread_mutex_destroy(&mutex);
 }
 
 // overloads from BaseNativeWindow
@@ -172,18 +183,12 @@ int X11NativeWindow::dequeueBuffer(BaseNativeWindowBuffer **buffer, int *fenceFd
     X11NativeWindowBuffer *wnb=NULL;
     TRACE("%p", buffer);
 
-    readQueue(false);
-
-    HYBRIS_TRACE_BEGIN("x11-platform", "dequeueBuffer_wait_for_buffer", "");
-
-    HYBRIS_TRACE_COUNTER("x11-platform", "m_freeBufs", "%i", m_freeBufs);
-
-    while (m_freeBufs == 0) {
-        HYBRIS_TRACE_COUNTER("x11-platform", "m_freeBufs", "%i", m_freeBufs);
-        readQueue(true);
-    }
-
     lock();
+    readQueue();
+
+    // Buffers come back from finishSwap()/cancelBuffer(), possibly on another thread.
+    while (m_freeBufs == 0)
+        pthread_cond_wait(&cond, &mutex);
 
     std::list<X11NativeWindowBuffer *>::iterator it = m_bufList.begin();
     for (; it != m_bufList.end(); it++)
@@ -196,25 +201,19 @@ int X11NativeWindow::dequeueBuffer(BaseNativeWindowBuffer **buffer, int *fenceFd
     }
 
     if (it==m_bufList.end()) {
-        HYBRIS_TRACE_BEGIN("x11-platform", "dequeueBuffer_worst_case_scenario", "");
-        HYBRIS_TRACE_END("x11-platform", "dequeueBuffer_worst_case_scenario", "");
-
         it = m_bufList.begin();
         for (; it != m_bufList.end() && (*it)->busy; it++)
         {}
-
     }
     if (it==m_bufList.end()) {
+        HYBRIS_ERROR("no free buffers although %d are counted as free", m_freeBufs);
         unlock();
-        HYBRIS_TRACE_BEGIN("x11-platform", "dequeueBuffer_no_free_buffers", "");
-        HYBRIS_TRACE_END("x11-platform", "dequeueBuffer_no_free_buffers", "");
-        TRACE("%p: no free buffers", buffer);
-        return NO_ERROR;
+        HYBRIS_TRACE_END("x11-platform", "dequeueBuffer", "");
+        return -EBUSY;
     }
 
     wnb = *it;
     assert(wnb!=NULL);
-    HYBRIS_TRACE_END("x11-platform", "dequeueBuffer_wait_for_buffer", "");
 
     /* If the buffer doesn't match the window anymore, re-allocate */
     if (wnb->width != m_width || wnb->height != m_height
@@ -231,13 +230,12 @@ int X11NativeWindow::dequeueBuffer(BaseNativeWindowBuffer **buffer, int *fenceFd
 
     wnb->busy = 1;
     *buffer = wnb;
-    queue.push_back(wnb);
+    if (fenceFd)
+        *fenceFd = -1;
     --m_freeBufs;
 
     HYBRIS_TRACE_COUNTER("x11-platform", "m_freeBufs", "%i", m_freeBufs);
-    HYBRIS_TRACE_BEGIN("x11-platform", "dequeueBuffer_gotBuffer", "-%p", wnb);
-    HYBRIS_TRACE_END("x11-platform", "dequeueBuffer_gotBuffer", "-%p", wnb);
-    HYBRIS_TRACE_END("x11-platform", "dequeueBuffer_wait_for_buffer", "");
+    HYBRIS_TRACE_END("x11-platform", "dequeueBuffer", "");
 
     unlock();
     return NO_ERROR;
@@ -250,42 +248,32 @@ int X11NativeWindow::lockBuffer(BaseNativeWindowBuffer* buffer){
     return NO_ERROR;
 }
 
-int X11NativeWindow::readQueue(bool block)
+// Drains pending Present events. The caller holds the lock.
+void X11NativeWindow::readQueue()
 {
-    int ret = 0;
+    if (!m_specialEvent)
+        return;
 
-    if (++m_queueReads == 1) {
-        if (m_specialEvent) {
-            xcb_generic_event_t    *ev;
-
-            if (!block)
-            {
-                while ((ev = xcb_poll_for_special_event(m_connection,
-                                                        m_specialEvent)) != NULL) {
-                    xcb_present_generic_event_t *ge = (xcb_present_generic_event_t *) ev;
-                    handlePresentEvent(ge);
-                }
-            }
-        }
-
-        // all threads waiting on the false branch will wake and return now, so we
-        // can safely set m_queueReads to 0 here instead of relying on every thread
-        // to decrement it. This prevents a race condition when a thread enters readQueue()
-        // before the one in this thread returns.
-        // The new thread would go in the false branch, and there would be no thread in the
-        // true branch, blocking the new thread and any other that will call readQueue in
-        // the future.
-        m_queueReads = 0;
-
-        pthread_cond_broadcast(&cond);
-
-    } else if (block) {
-        while (m_queueReads > 0) {
-            pthread_cond_wait(&cond, &mutex);
-        }
+    xcb_generic_event_t *ev;
+    while ((ev = xcb_poll_for_special_event(m_connection, m_specialEvent)) != NULL) {
+        handlePresentEvent((xcb_present_generic_event_t *) ev);
+        free(ev);
     }
+}
 
-    return ret;
+// Marks wnb as the last shown buffer and hands it back. The caller holds the lock.
+void X11NativeWindow::releaseBuffer(X11NativeWindowBuffer *wnb)
+{
+    std::list<X11NativeWindowBuffer *>::iterator it;
+    for (it = m_bufList.begin(); it != m_bufList.end(); it++)
+        (*it)->youngest = 0;
+    wnb->youngest = 1;
+    if (wnb->busy) {
+        wnb->busy = 0;
+        ++m_freeBufs;
+        pthread_cond_broadcast(&cond);
+    }
+    HYBRIS_TRACE_COUNTER("x11-platform", "m_freeBufs", "%i", m_freeBufs);
 }
 
 void X11NativeWindow::prepareSwap(EGLint *damage_rects, EGLint damage_n_rects)
@@ -298,64 +286,59 @@ void X11NativeWindow::prepareSwap(EGLint *damage_rects, EGLint damage_n_rects)
 
 void X11NativeWindow::finishSwap()
 {
-    static int serial = 0;
-    int ret = 0;
     lock();
 
-    X11NativeWindowBuffer *wnb = queue.front();
-    if (!wnb) {
-        wnb = m_lastBuffer;
-    } else {
+    X11NativeWindowBuffer *wnb;
+    if (!queue.empty()) {
+        wnb = queue.front();
         queue.pop_front();
+    } else {
+        // Nothing new was queued; show the last frame again.
+        wnb = m_lastBuffer;
+        if (!wnb || wnb->busy) {
+            unlock();
+            return;
+        }
+        wnb->busy = 1;
+        --m_freeBufs;
     }
-    assert(wnb);
     m_lastBuffer = wnb;
-    wnb->busy = 1;
-
-    // fronted.push_back(wnb);
 
     m_damage_rects = NULL;
     m_damage_n_rects = 0;
+    int interval = m_swap_interval;
     unlock();
 
     if (m_haveDRIHybris) {
+        static uint32_t serial = 0;
+
         if (wnb->pixmap == 0)
             wnb->pixmap_from_buffer(m_connection, m_window);
 
+        // FIXME: the buffer is handed back without waiting for PresentIdleNotify.
         xcb_present_pixmap(m_connection,
                             m_window,
                             wnb->pixmap,
-                            (uint32_t) serial++,
+                            serial++,
                             0,                                    /* valid */
                             0,                                    /* update */
                             0,                                    /* x_off */
                             0,                                    /* y_off */
                             None,                                 /* target_crtc */
-                            None,
-                            None,
-                            XCB_PRESENT_OPTION_NONE,
+                            None,                                 /* wait_fence */
+                            None,                                 /* idle_fence */
+                            interval == 0 ? XCB_PRESENT_OPTION_ASYNC : XCB_PRESENT_OPTION_NONE,
                             0,
                             0,
                             0, 0, NULL);
         xcb_flush(m_connection);
-
-        lock();
-
-        ++m_freeBufs;
-        HYBRIS_TRACE_COUNTER("x11-platform", "m_freeBufs", "%i", m_freeBufs);
-
-        std::list<X11NativeWindowBuffer *>::iterator it;
-        for (it = m_bufList.begin(); it != m_bufList.end(); it++)
-        {
-            (*it)->youngest = 0;
-        }
-        wnb->youngest = 1;
-        wnb->busy = 0;
-
-        unlock();
     } else {
         copyToX11(wnb);
     }
+
+    lock();
+    releaseBuffer(wnb);
+    unlock();
 }
 
 static int debugenvchecked = 0;
@@ -390,10 +373,12 @@ int X11NativeWindow::queueBuffer(BaseNativeWindowBuffer* buffer, int fenceFd)
         sync_wait(fenceFd, -1);
         close(fenceFd);
     }
+#else
+    (void)fenceFd;
     HYBRIS_TRACE_END("x11-platform", "queueBuffer_waiting_for_fence", "-%p", wnb);
 #endif
 
-    HYBRIS_TRACE_COUNTER("x11-platform", "fronted.size", "%i", fronted.size());
+    queue.push_back(wnb);
     HYBRIS_TRACE_END("x11-platform", "queueBuffer", "-%p", wnb);
 
     unlock();
@@ -405,6 +390,9 @@ int X11NativeWindow::cancelBuffer(BaseNativeWindowBuffer* buffer, int fenceFd){
     std::list<X11NativeWindowBuffer *>::iterator it;
     X11NativeWindowBuffer *wnb = (X11NativeWindowBuffer*) buffer;
 
+    if (fenceFd >= 0)
+        close(fenceFd);
+
     lock();
     HYBRIS_TRACE_BEGIN("x11-platform", "cancelBuffer", "-%p", wnb);
 
@@ -414,25 +402,13 @@ int X11NativeWindow::cancelBuffer(BaseNativeWindowBuffer* buffer, int fenceFd){
         if ((*it) == wnb)
             break;
     }
-    assert(it != m_bufList.end());
-
-    wnb->busy = 0;
-    ++m_freeBufs;
-    HYBRIS_TRACE_COUNTER("x11-platform", "m_freeBufs", "%i", m_freeBufs);
-
-    for (it = m_bufList.begin(); it != m_bufList.end(); it++)
-    {
-        (*it)->youngest = 0;
+    if (it == m_bufList.end()) {
+        HYBRIS_TRACE_END("x11-platform", "cancelBuffer", "-%p", wnb);
+        unlock();
+        return -EINVAL;
     }
-    wnb->youngest = 1;
 
-    if (m_queueReads != 0) {
-        // Some thread is waiting on wl_display_dispatch_queue(), possibly waiting for a wl_buffer.release
-        // event. Since we have now cancelled a buffer push an artificial event so that the dispatch returns
-        // and the thread can notice the cancelled buffer. This means there is a delay of one roundtrip,
-        // but I don't see other solution except having one dedicated thread for calling wl_display_dispatch_queue().
-        //wl_callback_destroy(wl_display_sync(m_display));
-    }
+    releaseBuffer(wnb);
 
     HYBRIS_TRACE_END("x11-platform", "cancelBuffer", "-%p", wnb);
     unlock();
@@ -504,29 +480,41 @@ int X11NativeWindow::setBuffersFormat(int format) {
     return NO_ERROR;
 }
 
+// The caller holds the lock or owns the window exclusively.
 void X11NativeWindow::destroyBuffer(X11NativeWindowBuffer* wnb)
 {
     TRACE("wnb:%p", wnb);
 
     assert(wnb != NULL);
 
-    int ret = 0;
+    std::deque<X11NativeWindowBuffer *>::iterator q;
+    for (q = queue.begin(); q != queue.end(); ) {
+        if (*q == wnb)
+            q = queue.erase(q);
+        else
+            ++q;
+    }
+    if (m_lastBuffer == wnb)
+        m_lastBuffer = NULL;
+
+    if (wnb->pixmap) {
+        xcb_free_pixmap(m_connection, wnb->pixmap);
+        wnb->pixmap = 0;
+    }
+    if (!wnb->busy)
+        m_freeBufs--;
 
     wnb->common.decRef(&wnb->common);
-    m_freeBufs--;
 }
 
 void X11NativeWindow::destroyBuffers()
 {
     TRACE("");
 
-    std::list<X11NativeWindowBuffer*>::iterator it = m_bufList.begin();
-    for (; it!=m_bufList.end(); ++it)
-    {
-        destroyBuffer(*it);
-        it = m_bufList.erase(it);
+    while (!m_bufList.empty()) {
+        destroyBuffer(m_bufList.front());
+        m_bufList.pop_front();
     }
-    m_bufList.clear();
     m_freeBufs = 0;
 }
 
@@ -537,6 +525,7 @@ X11NativeWindowBuffer *X11NativeWindow::addBuffer() {
     wnb = new ClientX11Buffer(m_width, m_height, m_format, m_usage, m_depth);
     m_bufList.push_back(wnb);
     ++m_freeBufs;
+    pthread_cond_broadcast(&cond);
 
     TRACE("wnb:%p width:%i height:%i format:x%x usage:x%x",
         wnb, wnb->width, wnb->height, wnb->format, wnb->usage);
@@ -545,31 +534,26 @@ X11NativeWindowBuffer *X11NativeWindow::addBuffer() {
 }
 
 int X11NativeWindow::setBufferCount(int cnt) {
-    int start = 0;
-
     TRACE("cnt:%d", cnt);
 
-    if (m_bufList.size() == cnt)
-        return NO_ERROR;
+    if (cnt < 1)
+        return -EINVAL;
 
     lock();
 
-    if (m_bufList.size() > cnt) {
-        /* Decreasing buffer count, remove from beginning */
-        std::list<X11NativeWindowBuffer*>::iterator it = m_bufList.begin();
-        for (int i = 0; i <= m_bufList.size() - cnt; i++ )
-        {
-            destroyBuffer(*it);
+    /* Decreasing buffer count: drop idle buffers only */
+    std::list<X11NativeWindowBuffer*>::iterator it = m_bufList.begin();
+    while ((int)m_bufList.size() > cnt && it != m_bufList.end()) {
+        if ((*it)->busy) {
             ++it;
-            m_bufList.pop_front();
+            continue;
         }
-
-    } else {
-        /* Increasing buffer count, start from current size */
-        for (int i = m_bufList.size(); i < cnt; i++)
-            X11NativeWindowBuffer *unused = addBuffer();
-
+        destroyBuffer(*it);
+        it = m_bufList.erase(it);
     }
+
+    while ((int)m_bufList.size() < cnt)
+        addBuffer();
 
     unlock();
 
@@ -601,71 +585,105 @@ int X11NativeWindow::setUsage(uint64_t usage) {
     return NO_ERROR;
 }
 
-void X11NativeWindow::copyToX11(X11NativeWindowBuffer *wnb) {
-    int ret;
-    void *vaddr;
-    std::list<X11NativeWindowBuffer *>::iterator it;
-
-    ret = hybris_gralloc_lock(wnb->handle, wnb->usage, 0, 0, wnb->width, wnb->height, &vaddr);
-    TRACE("wnb:%p gralloc lock returns %i", wnb, ret);
-    TRACE("wnb:%p lock to vaddr %p", wnb, vaddr);
-    TRACE("wnb:%p width=%d stride=%d height=%d format=%d", wnb, wnb->width, wnb->stride, wnb->height, wnb->format);
-
+void X11NativeWindow::destroyImage()
+{
     if (!m_image)
-    {
-        if (m_useShm)
-        {
-            m_image = XShmCreateImage(m_display,
-                        CopyFromParent,
-                        m_depth,
-                        ZPixmap, 0, &m_shminfo, wnb->stride, wnb->height);
+        return;
 
-            m_shminfo.shmid = shmget(IPC_PRIVATE,
-                m_image->bytes_per_line * m_image->height,
-                IPC_CREAT|0777);
+    if (m_shminfo.shmaddr) {
+        XShmDetach(m_display, &m_shminfo);
+        XSync(m_display, False);
+        shmdt(m_shminfo.shmaddr);
+        m_shminfo.shmaddr = NULL;
+    }
+    // XDestroyImage frees data, which is shm or gralloc memory here.
+    m_image->data = NULL;
+    XDestroyImage(m_image);
+    m_image = NULL;
+}
 
-            m_shminfo.shmaddr = m_image->data = (char *)shmat(m_shminfo.shmid, 0, 0);
-            m_shminfo.readOnly = 0;
+bool X11NativeWindow::createShmImage(int stride, int height)
+{
+    m_image = XShmCreateImage(m_display, CopyFromParent, m_depth,
+                              ZPixmap, 0, &m_shminfo, stride, height);
+    if (!m_image)
+        return false;
 
-            TRACE("m_shminfo.shmaddr %p", m_shminfo.shmaddr);
+    m_shminfo.shmid = shmget(IPC_PRIVATE, m_image->bytes_per_line * m_image->height,
+                             IPC_CREAT | 0600);
+    if (m_shminfo.shmid < 0)
+        goto fail_image;
 
-            XShmAttach(m_display, &m_shminfo);
-        }
-        else
-        {
-            m_image = XCreateImage(m_display,
-                                CopyFromParent,
-                                m_depth,
-                                ZPixmap, 0, (char *)vaddr, wnb->stride, wnb->height, 32, 0);
-        }
+    m_shminfo.shmaddr = m_image->data = (char *)shmat(m_shminfo.shmid, 0, 0);
+    if (m_shminfo.shmaddr == (char *)-1) {
+        m_shminfo.shmaddr = NULL;
+        shmctl(m_shminfo.shmid, IPC_RMID, NULL);
+        goto fail_image;
+    }
+    m_shminfo.readOnly = 0;
+
+    if (!XShmAttach(m_display, &m_shminfo)) {
+        shmdt(m_shminfo.shmaddr);
+        m_shminfo.shmaddr = NULL;
+        shmctl(m_shminfo.shmid, IPC_RMID, NULL);
+        goto fail_image;
+    }
+    // Once the server has attached, mark the segment for removal so it cannot leak.
+    XSync(m_display, False);
+    shmctl(m_shminfo.shmid, IPC_RMID, NULL);
+
+    TRACE("m_shminfo.shmaddr %p", m_shminfo.shmaddr);
+    return true;
+
+fail_image:
+    m_image->data = NULL;
+    XDestroyImage(m_image);
+    m_image = NULL;
+    return false;
+}
+
+void X11NativeWindow::copyToX11(X11NativeWindowBuffer *wnb) {
+    void *vaddr = NULL;
+
+    int ret = hybris_gralloc_lock(wnb->handle, wnb->usage, 0, 0, wnb->width, wnb->height, &vaddr);
+    TRACE("wnb:%p gralloc lock returns %i vaddr %p", wnb, ret, vaddr);
+    TRACE("wnb:%p width=%d stride=%d height=%d format=%d", wnb, wnb->width, wnb->stride, wnb->height, wnb->format);
+    if (ret != 0 || !vaddr) {
+        HYBRIS_ERROR("failed to lock buffer %p: %d", wnb, ret);
+        return;
     }
 
+    if (m_image && (m_image->width != wnb->stride || m_image->height != wnb->height))
+        destroyImage();
+
+    if (!m_image && m_useShm && !createShmImage(wnb->stride, wnb->height)) {
+        HYBRIS_WARN("MIT-SHM setup failed, falling back to XPutImage");
+        m_useShm = false;
+    }
+    if (!m_image && !m_useShm)
+        m_image = XCreateImage(m_display, CopyFromParent, m_depth,
+                               ZPixmap, 0, NULL, wnb->stride, wnb->height, 32, 0);
+    if (!m_image) {
+        hybris_gralloc_unlock(wnb->handle);
+        return;
+    }
 
     if (m_useShm)
     {
         memcpy(m_image->data, vaddr, m_image->bytes_per_line * m_image->height);
         hybris_gralloc_unlock(wnb->handle);
-        XShmPutImage(m_display, m_window, m_gc, m_image, 0, 0, 0, 0, m_width, m_height, 0);
+        XShmPutImage(m_display, m_window, m_gc, m_image, 0, 0, 0, 0, wnb->width, wnb->height, 0);
+        XFlush(m_display);
     }
     else
     {
         m_image->data = (char *)vaddr;
-        XPutImage(m_display, m_window, m_gc, m_image, 0, 0, 0, 0, m_width, m_height);
+        XPutImage(m_display, m_window, m_gc, m_image, 0, 0, 0, 0, wnb->width, wnb->height);
+        // XPutImage copies into the request buffer; send it before unlocking.
+        XFlush(m_display);
+        m_image->data = NULL;
         hybris_gralloc_unlock(wnb->handle);
     }
-
-    lock();
-
-    ++m_freeBufs;
-    HYBRIS_TRACE_COUNTER("x11-platform", "m_freeBufs", "%i", m_freeBufs);
-    for (it = m_bufList.begin(); it != m_bufList.end(); it++)
-    {
-        (*it)->youngest = 0;
-    }
-    wnb->youngest = 1;
-    wnb->busy = 0;
-
-    unlock();
 }
 
 void X11NativeWindow::registerForPresentEvents()
@@ -690,6 +708,9 @@ void X11NativeWindow::registerForPresentEvents()
 
     error = xcb_request_check(m_connection, cookie);
     if (error) {
+        free(error);
+        xcb_unregister_for_special_event(m_connection, m_specialEvent);
+        m_specialEvent = 0;
         return;
     }
     TRACE("registered for present events\n");
@@ -715,7 +736,7 @@ void X11NativeWindowBuffer::pixmap_from_buffer(xcb_connection_t *connection, xcb
         fds[i] = dup(handle->data[i]);
     }
 
-    xcb_drihybris_pixmap_from_buffer_checked(connection,
+    xcb_drihybris_pixmap_from_buffer(connection,
                                (pixmap = xcb_generate_id(connection)),
                                drawable,
                                stride * height * 4,
