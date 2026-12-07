@@ -157,7 +157,8 @@ private:
     void readQueue();
     void releaseBuffer(X11NativeWindowBuffer *wnb);
     void destroyImage();
-    bool createShmImage(int stride, int height);
+    bool createShmImage(int width, int height);
+    bool createImage(int width, int height);
 
     void copyToX11(X11NativeWindowBuffer *wnb);
     void tryEnableDRIHybris();

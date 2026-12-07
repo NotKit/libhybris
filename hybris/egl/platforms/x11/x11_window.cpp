@@ -595,17 +595,17 @@ void X11NativeWindow::destroyImage()
         XSync(m_display, False);
         shmdt(m_shminfo.shmaddr);
         m_shminfo.shmaddr = NULL;
+        // XDestroyImage would free() the shm address.
+        m_image->data = NULL;
     }
-    // XDestroyImage frees data, which is shm or gralloc memory here.
-    m_image->data = NULL;
     XDestroyImage(m_image);
     m_image = NULL;
 }
 
-bool X11NativeWindow::createShmImage(int stride, int height)
+bool X11NativeWindow::createShmImage(int width, int height)
 {
     m_image = XShmCreateImage(m_display, CopyFromParent, m_depth,
-                              ZPixmap, 0, &m_shminfo, stride, height);
+                              ZPixmap, 0, &m_shminfo, width, height);
     if (!m_image)
         return false;
 
@@ -642,8 +642,88 @@ fail_image:
     return false;
 }
 
+bool X11NativeWindow::createImage(int width, int height)
+{
+    m_image = XCreateImage(m_display, CopyFromParent, m_depth,
+                           ZPixmap, 0, NULL, width, height, 32, 0);
+    if (!m_image)
+        return false;
+    m_image->data = (char *)malloc(m_image->bytes_per_line * height);
+    if (!m_image->data) {
+        XDestroyImage(m_image);
+        m_image = NULL;
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Converts one row of a gralloc buffer to the 32 bpp xRGB layout of
+ * depth 24/32 TrueColor visuals.
+ */
+static void convertRow(uint32_t *dst, const void *src, int format, int width)
+{
+    switch (format) {
+    case HAL_PIXEL_FORMAT_BGRA_8888:
+        memcpy(dst, src, width * 4);
+        break;
+    case HAL_PIXEL_FORMAT_RGBA_8888:
+    case HAL_PIXEL_FORMAT_RGBX_8888: {
+        const uint32_t *p = (const uint32_t *)src;
+        for (int x = 0; x < width; x++) {
+            uint32_t v = p[x];
+            dst[x] = (v & 0xff00ff00) | ((v & 0xff) << 16) | ((v >> 16) & 0xff);
+        }
+        if (format == HAL_PIXEL_FORMAT_RGBX_8888)
+            for (int x = 0; x < width; x++)
+                dst[x] |= 0xff000000;
+        break;
+    }
+    case HAL_PIXEL_FORMAT_RGBA_1010102: {
+        const uint32_t *p = (const uint32_t *)src;
+        for (int x = 0; x < width; x++) {
+            uint32_t v = p[x];
+            dst[x] = ((v >> 30) * 0x55u) << 24 | ((v >> 2) & 0xff) << 16 |
+                     ((v >> 12) & 0xff) << 8 | ((v >> 22) & 0xff);
+        }
+        break;
+    }
+    case HAL_PIXEL_FORMAT_RGB_565: {
+        const uint16_t *p = (const uint16_t *)src;
+        for (int x = 0; x < width; x++) {
+            uint32_t v = p[x];
+            uint32_t r = (v >> 11) & 0x1f, g = (v >> 5) & 0x3f, b = v & 0x1f;
+            dst[x] = 0xff000000 | ((r << 3) | (r >> 2)) << 16 |
+                     ((g << 2) | (g >> 4)) << 8 | ((b << 3) | (b >> 2));
+        }
+        break;
+    }
+    }
+}
+
+static int bytesPerPixel(int format)
+{
+    switch (format) {
+    case HAL_PIXEL_FORMAT_BGRA_8888:
+    case HAL_PIXEL_FORMAT_RGBA_8888:
+    case HAL_PIXEL_FORMAT_RGBX_8888:
+    case HAL_PIXEL_FORMAT_RGBA_1010102:
+        return 4;
+    case HAL_PIXEL_FORMAT_RGB_565:
+        return 2;
+    default:
+        return 0;
+    }
+}
+
 void X11NativeWindow::copyToX11(X11NativeWindowBuffer *wnb) {
     void *vaddr = NULL;
+
+    int bpp = bytesPerPixel(wnb->format);
+    if (!bpp) {
+        HYBRIS_ERROR("unsupported buffer format %d", wnb->format);
+        return;
+    }
 
     int ret = hybris_gralloc_lock(wnb->handle, wnb->usage, 0, 0, wnb->width, wnb->height, &vaddr);
     TRACE("wnb:%p gralloc lock returns %i vaddr %p", wnb, ret, vaddr);
@@ -653,36 +733,35 @@ void X11NativeWindow::copyToX11(X11NativeWindowBuffer *wnb) {
         return;
     }
 
-    if (m_image && (m_image->width != wnb->stride || m_image->height != wnb->height))
+    if (m_image && (m_image->width != wnb->width || m_image->height != wnb->height))
         destroyImage();
 
-    if (!m_image && m_useShm && !createShmImage(wnb->stride, wnb->height)) {
+    if (!m_image && m_useShm && !createShmImage(wnb->width, wnb->height)) {
         HYBRIS_WARN("MIT-SHM setup failed, falling back to XPutImage");
         m_useShm = false;
     }
     if (!m_image && !m_useShm)
-        m_image = XCreateImage(m_display, CopyFromParent, m_depth,
-                               ZPixmap, 0, NULL, wnb->stride, wnb->height, 32, 0);
-    if (!m_image) {
+        createImage(wnb->width, wnb->height);
+    if (!m_image || m_image->bits_per_pixel != 32) {
+        HYBRIS_ERROR("no usable 32 bpp XImage for depth %d", m_depth);
+        destroyImage();
         hybris_gralloc_unlock(wnb->handle);
         return;
     }
 
-    if (m_useShm)
-    {
-        memcpy(m_image->data, vaddr, m_image->bytes_per_line * m_image->height);
-        hybris_gralloc_unlock(wnb->handle);
+    for (int y = 0; y < wnb->height; y++)
+        convertRow((uint32_t *)(m_image->data + y * m_image->bytes_per_line),
+                   (const char *)vaddr + y * wnb->stride * bpp,
+                   wnb->format, wnb->width);
+    hybris_gralloc_unlock(wnb->handle);
+
+    if (m_useShm) {
         XShmPutImage(m_display, m_window, m_gc, m_image, 0, 0, 0, 0, wnb->width, wnb->height, 0);
-        XFlush(m_display);
-    }
-    else
-    {
-        m_image->data = (char *)vaddr;
+        // The next frame rewrites the segment; wait until the server has read it.
+        XSync(m_display, False);
+    } else {
         XPutImage(m_display, m_window, m_gc, m_image, 0, 0, 0, 0, wnb->width, wnb->height);
-        // XPutImage copies into the request buffer; send it before unlocking.
         XFlush(m_display);
-        m_image->data = NULL;
-        hybris_gralloc_unlock(wnb->handle);
     }
 }
 
