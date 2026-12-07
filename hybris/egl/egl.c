@@ -242,6 +242,12 @@ EGLDisplay __eglHybrisGetPlatformDisplayCommon(EGLenum platform,
 			break;
 #endif
 
+#ifdef WANT_X11
+		case EGL_PLATFORM_X11_KHR:
+			hybris_ws = "x11";
+			break;
+#endif
+
 		default:
 			__eglHybrisSetError(EGL_BAD_PARAMETER);
 			return EGL_NO_DISPLAY;

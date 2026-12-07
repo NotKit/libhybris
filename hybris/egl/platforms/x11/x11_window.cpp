@@ -26,6 +26,7 @@
 
 #include <android-config.h>
 #include "x11_window.h"
+#include <hardware/gralloc.h>
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -331,7 +332,7 @@ void X11NativeWindow::finishSwap()
                             0,                                    /* y_off */
                             None,                                 /* target_crtc */
                             None,
-                            NULL,
+                            None,
                             XCB_PRESENT_OPTION_NONE,
                             0,
                             0,
@@ -588,7 +589,7 @@ int X11NativeWindow::setBuffersDimensions(int width, int height) {
     return NO_ERROR;
 }
 
-int X11NativeWindow::setUsage(int usage) {
+int X11NativeWindow::setUsage(uint64_t usage) {
 //     if ((usage | GRALLOC_USAGE_HW_TEXTURE) != m_usage)
 //     {
 //         TRACE("old-usage:x%x new-usage:x%x", m_usage, usage);

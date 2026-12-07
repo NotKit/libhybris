@@ -93,6 +93,16 @@ AC_ARG_ENABLE(wayland,
   [wayland="no"])
 AM_CONDITIONAL( [WANT_WAYLAND], [test x"$wayland" = x"yes"])
 
+AC_ARG_ENABLE(x11,
+  [  --enable-x11                EGL X11 platform (default=disabled)],
+  [x11=$enableval],
+  [x11="no"])
+AS_IF([test x"$x11" = x"yes"], [
+	PKG_CHECK_MODULES(X11, [x11 x11-xcb xcb xcb-present xext],, exit)
+	AC_DEFINE(WANT_X11, [], [We want the X11 EGL platform])
+])
+AM_CONDITIONAL( [WANT_X11], [test x"$x11" = x"yes"])
+
 AC_ARG_ENABLE(glvnd,
   [  --enable-glvnd                                 Enable GLVND support])
 AM_CONDITIONAL( [WANT_GLVND], [test "$enable_glvnd" = "yes"])

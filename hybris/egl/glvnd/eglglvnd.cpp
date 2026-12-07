@@ -101,6 +101,9 @@ __eglGLVNDGetVendorString(int name)
 #ifdef WANT_WAYLAND
             " EGL_EXT_platform_wayland EGL_KHR_platform_wayland"
 #endif
+#ifdef WANT_X11
+            " EGL_EXT_platform_x11 EGL_KHR_platform_x11"
+#endif
             ;
     }
 
